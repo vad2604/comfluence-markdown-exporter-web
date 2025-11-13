@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 from pathlib import Path
 from typing import Annotated
@@ -6,7 +8,6 @@ import typer
 
 from confluence_markdown_exporter import __version__
 from confluence_markdown_exporter.utils.app_data_store import get_settings
-from confluence_markdown_exporter.utils.app_data_store import set_setting
 from confluence_markdown_exporter.utils.config_interactive import main_config_menu_loop
 from confluence_markdown_exporter.utils.measure_time import measure
 from confluence_markdown_exporter.utils.type_converter import str_to_bool
@@ -16,10 +17,6 @@ DEBUG: bool = str_to_bool(os.getenv("DEBUG", "False"))
 app = typer.Typer()
 
 
-def override_output_path_config(value: Path | None) -> None:
-    """Override the default output path if provided."""
-    if value is not None:
-        set_setting("export.output_path", value)
 
 
 @app.command(help="Export one or more Confluence pages by ID or URL to Markdown.")
@@ -36,7 +33,6 @@ def pages(
 
     with measure(f"Export pages {', '.join(pages)}"):
         for page in pages:
-            override_output_path_config(output_path)
             _page = Page.from_id(int(page)) if page.isdigit() else Page.from_url(page)
             _page.export()
 
@@ -55,7 +51,6 @@ def pages_with_descendants(
 
     with measure(f"Export pages {', '.join(pages)} with descendants"):
         for page in pages:
-            override_output_path_config(output_path)
             _page = Page.from_id(int(page)) if page.isdigit() else Page.from_url(page)
             _page.export_with_descendants()
 
@@ -74,7 +69,6 @@ def spaces(
 
     with measure(f"Export spaces {', '.join(space_keys)}"):
         for space_key in space_keys:
-            override_output_path_config(output_path)
             space = Space.from_key(space_key)
             space.export()
 
@@ -91,7 +85,6 @@ def all_spaces(
     from confluence_markdown_exporter.confluence import Organization
 
     with measure("Export all spaces"):
-        override_output_path_config(output_path)
         org = Organization.from_api()
         org.export()
 

@@ -17,6 +17,7 @@ from typing import Literal
 from typing import TypeAlias
 from typing import cast
 
+import time
 import yaml
 from atlassian.errors import ApiError
 from atlassian.errors import ApiNotFoundError
@@ -28,10 +29,9 @@ from pydantic import BaseModel
 from requests import HTTPError
 from tqdm import tqdm
 
-from confluence_markdown_exporter.api_clients import get_confluence_instance
+from confluence_markdown_exporter.api_clients import get_confluence_instance, get_confluence
 from confluence_markdown_exporter.api_clients import get_jira_instance
 from confluence_markdown_exporter.utils.app_data_store import get_settings
-from confluence_markdown_exporter.utils.app_data_store import set_setting
 from confluence_markdown_exporter.utils.export import sanitize_filename
 from confluence_markdown_exporter.utils.export import sanitize_key
 from confluence_markdown_exporter.utils.export import save_file
@@ -44,9 +44,15 @@ StrPath: TypeAlias = str | PathLike[str]
 DEBUG: bool = str_to_bool(os.getenv("DEBUG", "False"))
 
 logger = logging.getLogger(__name__)
+# Настройка логгера один раз при запуске
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
 
 settings = get_settings()
-confluence = get_confluence_instance()
 
 
 class JiraIssue(BaseModel):
@@ -93,19 +99,19 @@ class User(BaseModel):
     @functools.lru_cache(maxsize=100)
     def from_username(cls, username: str) -> "User":
         return cls.from_json(
-            cast("JsonResponse", confluence.get_user_details_by_username(username))
+            cast("JsonResponse", get_confluence().get_user_details_by_username(username))
         )
 
     @classmethod
     @functools.lru_cache(maxsize=100)
     def from_userkey(cls, userkey: str) -> "User":
-        return cls.from_json(cast("JsonResponse", confluence.get_user_details_by_userkey(userkey)))
+        return cls.from_json(cast("JsonResponse", get_confluence().get_user_details_by_userkey(userkey)))
 
     @classmethod
     @functools.lru_cache(maxsize=100)
     def from_accountid(cls, accountid: str) -> "User":
         return cls.from_json(
-            cast("JsonResponse", confluence.get_user_details_by_accountid(accountid))
+            cast("JsonResponse", get_confluence().get_user_details_by_accountid(accountid))
         )
 
 
@@ -147,7 +153,7 @@ class Organization(BaseModel):
         return cls.from_json(
             cast(
                 "JsonResponse",
-                confluence.get_all_spaces(
+                get_confluence().get_all_spaces(
                     space_type="global", space_status="current", expand="homepage"
                 ),
             )
@@ -181,7 +187,7 @@ class Space(BaseModel):
     @functools.lru_cache(maxsize=100)
     def from_key(cls, space_key: str) -> "Space":
         return cls.from_json(
-            cast("JsonResponse", confluence.get_space(space_key, expand="homepage"))
+            cast("JsonResponse", get_confluence().get_space(space_key, expand="homepage"))
         )
 
 
@@ -290,7 +296,7 @@ class Attachment(Document):
         while size >= paging_limit:
             response = cast(
                 "JsonResponse",
-                confluence.get_attachments_from_content(
+                get_confluence().get_attachments_from_content(
                     page_id,
                     start=start,
                     limit=paging_limit,
@@ -306,21 +312,20 @@ class Attachment(Document):
         return attachments
 
     def export(self) -> None:
-        filepath = settings.export.output_path / self.export_path
-        if filepath.exists():
+        start_time = time.time()
+        logger.info(f"Starting export of page '{self.title}' (ID: {self.id})")
+
+        if self.title == "Page not accessible":
+            logger.warning(f"Skipping export for inaccessible page with ID {self.id}")
             return
 
-        try:
-            response = confluence._session.get(str(confluence.url + self.download_link))
-            response.raise_for_status()  # Raise error if request fails
-        except HTTPError:
-            logger.warning(f"There is no attachment with title '{self.title}'. Skipping export.")
-            return
+        if DEBUG:
+            self.export_body()
+        self.export_markdown()
+        self.export_attachments()
 
-        save_file(
-            filepath,
-            response.content,
-        )
+        duration = time.time() - start_time
+        logger.info(f"Page '{self.title}' (ID: {self.id}) exported in {duration:.2f}s")
 
 
 class Page(Document):
@@ -341,12 +346,12 @@ class Page(Document):
         results = []
 
         try:
-            response = confluence.get(url, params=params)
+            response = get_confluence().get(url, params=params)
             results.extend(response.get("results", []))
             next_path = response.get("_links").get("next")
 
             while next_path:
-                response = confluence.get(next_path)
+                response = get_confluence().get(next_path)
                 results.extend(response.get("results", []))
                 next_path = response.get("_links").get("next")
 
@@ -386,7 +391,17 @@ class Page(Document):
 
     @property
     def markdown(self) -> str:
-        return self.Converter(self).markdown
+        import re
+        raw_markdown = self.Converter(self).markdown
+
+        # 1. Убираем избыточные переводы строк (более 3 подряд)
+        cleaned = re.sub(r'\s{4,}', '\n\n\n', raw_markdown)
+
+        # 2. Заменяем любые последовательности из 20+ дефисов на '---'
+        #    Это уберёт артефакты вроде длинных линий в таблицах
+        cleaned = re.sub(r'-{20,}', '---', cleaned)
+
+        return cleaned
 
     def export(self) -> None:
         if self.title == "Page not accessible":
@@ -493,17 +508,22 @@ class Page(Document):
     @classmethod
     @functools.lru_cache(maxsize=1000)
     def from_id(cls, page_id: int) -> "Page":
+        start_time = time.time()
         try:
-            return cls.from_json(
+            logger.info(f"Fetching page {page_id} from Confluence...")
+            result = cls.from_json(
                 cast(
                     "JsonResponse",
-                    confluence.get_page_by_id(
+                    get_confluence().get_page_by_id(
                         page_id,
                         expand="body.view,body.export_view,body.editor2,metadata.labels,"
-                        "metadata.properties,ancestors",
+                               "metadata.properties,ancestors",
                     ),
                 )
             )
+            duration = time.time() - start_time
+            logger.info(f"Page {page_id} fetched in {duration:.2f}s")
+            return result
         except (ApiError, HTTPError):
             logger.warning(f"Could not access page with ID {page_id}")
             # Return a minimal page object with error information
@@ -524,9 +544,8 @@ class Page(Document):
         """Retrieve a Page object given a Confluence page URL."""
         url = urllib.parse.urlparse(page_url)
         hostname = url.hostname
-        if hostname and hostname not in str(settings.auth.confluence.url):
+        if hostname and hostname not in str(settings.auth.get_confluence().url):
             global confluence  # noqa: PLW0603
-            set_setting("auth.confluence.url", f"{url.scheme}://{hostname}/")
             confluence = get_confluence_instance()  # Refresh instance with new URL
 
         path = url.path.rstrip("/")
@@ -539,7 +558,7 @@ class Page(Document):
             page_title = urllib.parse.unquote_plus(match.group(2))
             page_data = cast(
                 "JsonResponse",
-                confluence.get_page_by_title(space=space_key, title=page_title, expand="version"),
+                get_confluence().get_page_by_title(space=space_key, title=page_title, expand="version"),
             )
             return Page.from_id(page_data["id"])
 
@@ -832,15 +851,19 @@ class Page(Document):
 
             return super().convert_a(el, text, parent_tags)
 
+        # def convert_page_link(self, page_id: int) -> str:
+        #     if not page_id:
+        #         msg = "Page link does not have valid page_id."
+        #         raise ValueError(msg)
+        #
+        #     page = Page.from_id(page_id)
+        #     page_path = self._get_path_for_href(page.export_path, settings.export.page_href)
+        #
+        #     return f"[{page.title}]({page_path.replace(' ', '%20')})"
+
         def convert_page_link(self, page_id: int) -> str:
-            if not page_id:
-                msg = "Page link does not have valid page_id."
-                raise ValueError(msg)
-
-            page = Page.from_id(page_id)
-            page_path = self._get_path_for_href(page.export_path, settings.export.page_href)
-
-            return f"[{page.title}]({page_path.replace(' ', '%20')})"
+            # Вместо запроса — используем только ID
+            return f"[Page {page_id}](/wiki/pages/{page_id})"
 
         def convert_attachment_link(
             self, el: BeautifulSoup, text: str, parent_tags: list[str]
@@ -978,12 +1001,13 @@ def export_page(page_id: int) -> None:
 
 
 def export_pages(page_ids: list[int]) -> None:
-    """Export a list of Confluence pages to Markdown.
+    """Export a list of Confluence pages to Markdown."""
+    total_start = time.time()
+    logger.info(f"Starting export of {len(page_ids)} pages")
 
-    Args:
-        page_ids: List of pages to export.
-        output_path: The output path.
-    """
     for page_id in (pbar := tqdm(page_ids, smoothing=0.05)):
         pbar.set_postfix_str(f"Exporting page {page_id}")
         export_page(page_id)
+
+    total_duration = time.time() - total_start
+    logger.info(f"Finished exporting {len(page_ids)} pages in {total_duration:.2f}s")

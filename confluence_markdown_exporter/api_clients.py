@@ -11,7 +11,6 @@ from questionary import Style
 
 from confluence_markdown_exporter.utils.app_data_store import ApiDetails
 from confluence_markdown_exporter.utils.app_data_store import get_settings
-from confluence_markdown_exporter.utils.app_data_store import set_setting
 from confluence_markdown_exporter.utils.config_interactive import main_config_menu_loop
 from confluence_markdown_exporter.utils.type_converter import str_to_bool
 
@@ -19,6 +18,13 @@ DEBUG: bool = str_to_bool(os.getenv("DEBUG", "False"))
 
 logger = logging.getLogger(__name__)
 
+_confluence_instance = None
+
+def get_confluence() -> ConfluenceApiSdk:
+    global _confluence_instance
+    if _confluence_instance is None:
+        _confluence_instance = get_confluence_instance()
+    return _confluence_instance
 
 def response_hook(
     response: requests.Response, *_args: object, **_kwargs: object
@@ -40,18 +46,24 @@ class ApiClientFactory:
 
     def create_confluence(self, auth: ApiDetails) -> ConfluenceApiSdk:
         try:
+            auth_kwargs = {}
+            if auth.pat.get_secret_value():
+                auth_kwargs["token"] = auth.pat.get_secret_value()
+            else:
+                auth_kwargs["username"] = auth.username.get_secret_value()
+                auth_kwargs["password"] = auth.api_token.get_secret_value()
+
             instance = ConfluenceApiSdk(
                 url=str(auth.url),
-                username=auth.username.get_secret_value() if auth.api_token else None,
-                password=auth.api_token.get_secret_value() if auth.api_token else None,
-                token=auth.pat.get_secret_value() if auth.pat else None,
-                **self.connection_config,
+                verify_ssl=False,
+                **auth_kwargs,
             )
             instance.get_all_spaces(limit=1)
+            return instance
+
         except Exception as e:
             msg = f"Confluence connection failed: {e}"
             raise ConnectionError(msg) from e
-        return instance
 
     def create_jira(self, auth: ApiDetails) -> JiraApiSdk:
         try:
@@ -70,29 +82,21 @@ class ApiClientFactory:
 
 
 def get_confluence_instance() -> ConfluenceApiSdk:
-    """Get authenticated Confluence API client using current settings."""
     settings = get_settings()
     auth = settings.auth
-    connection_config = settings.connection_config.model_dump()
+    connection_config = settings.connection_config
 
-    while True:
-        try:
-            confluence = ApiClientFactory(connection_config).create_confluence(auth.confluence)
-            break
-        except ConnectionError:
-            questionary.print(
-                "Confluence connection failed: Redirecting to Confluence authentication config...",
-                style="fg:red bold",
-            )
-            main_config_menu_loop("auth.confluence")
-            settings = get_settings()
-            auth = settings.auth
+    if not auth.confluence.url:
+        raise ValueError("Confluence URL is not configured. Please set CME_AUTH_CONFLUENCE_URL in .env")
 
-    if DEBUG:
-        confluence.session.hooks["response"] = [response_hook]
-
-    return confluence
-
+    try:
+        confluence = ApiClientFactory(connection_config).create_confluence(auth.confluence)
+        return confluence
+    except ConnectionError as e:
+        raise RuntimeError(
+            "Failed to connect to Confluence. Please check your .env configuration: "
+            "CME_AUTH_CONFLUENCE_URL, CME_AUTH_CONFLUENCE_USERNAME, CME_AUTH_CONFLUENCE_API_TOKEN"
+        ) from e
 
 @lru_cache(maxsize=1)
 def get_jira_instance() -> JiraApiSdk:
@@ -113,7 +117,6 @@ def get_jira_instance() -> JiraApiSdk:
                 style=Style([("question", "fg:yellow")]),
             ).ask()
             if use_confluence:
-                set_setting("auth.jira", auth.confluence.model_dump())
                 settings = get_settings()
                 auth = settings.auth
                 continue

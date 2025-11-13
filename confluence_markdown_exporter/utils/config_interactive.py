@@ -12,10 +12,7 @@ from questionary import Choice
 from questionary import Style
 
 from confluence_markdown_exporter.utils.app_data_store import ConfigModel
-from confluence_markdown_exporter.utils.app_data_store import get_app_config_path
 from confluence_markdown_exporter.utils.app_data_store import get_settings
-from confluence_markdown_exporter.utils.app_data_store import reset_to_defaults
-from confluence_markdown_exporter.utils.app_data_store import set_setting
 
 custom_style = Style(
     [
@@ -240,7 +237,6 @@ def _main_config_menu(settings: dict, default: tuple[str, bool] | None = None) -
                 default_value = c.value
                 break
     return questionary.select(
-        f"Config file location: {get_app_config_path()}\n\nSelect a config to change (or reset):",
         choices=choices,
         style=custom_style,
         default=default_value,
@@ -281,7 +277,6 @@ def _reset_and_reload(parent_key: str | None, display_title: str | None = None) 
     confirm = questionary.confirm(confirm_msg, style=custom_style).ask()
     if not confirm:
         return
-    reset_to_defaults(parent_key if parent_key else None)
     updated = get_settings().model_dump()
     if parent_key:
         # Traverse to the correct nested dict for jmespath/dot-paths
@@ -388,7 +383,6 @@ def _edit_dict_config_loop(  # noqa: C901, PLR0912
                 value_cast = _prompt_for_new_value(key, current_value, model)
                 if value_cast is not None:
                     try:
-                        set_setting(f"{parent_key}.{key}" if parent_key else key, value_cast)
                         config_dict[key] = value_cast
                         questionary.print(f"{parent_key}.{key} updated to {value_cast}.")
                         selected_key = key
@@ -449,7 +443,6 @@ def main_config_menu_loop(jump_to: str | None = None) -> None:  # noqa: C901
                     # User cancelled or made no change: do not update config
                     break
                 try:
-                    set_setting(key, value_cast)
                     questionary.print(f"{key} updated to {value_cast}.")
                     last_selected = (key, is_dict)
                     break
